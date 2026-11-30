@@ -66,7 +66,8 @@ resource "local_file" "github-runners-images" {
   content = templatefile("${path.module}/build-image.template.sh", {
     service_account             = module.service-account-compute-vm-github-runners.email
     image_name                  = each.value
-    image_family                = var.github_runners_default_image[each.value]
+    image_family                = var.github_runners_default_image[try(var.github_runners_images[each.value].base, each.value)]
+    image_setup                 = base64encode(try(var.github_runners_images[each.value].setup, ""))
     startup_script_gcs          = "${module.gcs-github-runners-startup-script.url}/${google_storage_bucket_object.github-runners-startup-script.output_name}"
     machine_type                = can(regex("arm64", each.value)) ? var.github_runners_default_type["arm64"].instance_type : var.github_runners_default_type["amd64"].instance_type
     disk_type                   = can(regex("arm64", each.value)) ? var.github_runners_default_type["arm64"].disk_type : var.github_runners_default_type["amd64"].disk_type

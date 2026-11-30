@@ -70,6 +70,11 @@ case $(uname -m) in
 		;;
 esac
 
+# A runner VM lives for one job and boots from an image baked from the latest Ubuntu release, so
+# updating packages at boot only costs the job: it holds the dpkg lock the job's own apt installs
+# need, and fetches packages the mirror is still publishing. Rebaking is what updates the fleet.
+sudo systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
+
 # Install dependencies
 echo "Installing system dependencies..."
 sudo apt-get update -yq
@@ -95,6 +100,8 @@ sudo apt-get install -y \
 	tar \
 	unzip \
 	zip
+
+sudo apt-get purge -y unattended-upgrades
 
 # Verify required commands are available
 readonly REQUIRED_COMMANDS=(curl gzip jq sed tar)
@@ -243,6 +250,14 @@ curl -fsSL "https://github.com/actions/python-versions/releases/download/$MY_PYT
 (cd "$MY_PYTHON_TMP" && sudo RUNNER_TOOL_CACHE="$MY_TOOL_CACHE" \
 	LD_LIBRARY_PATH="$MY_TOOL_CACHE/Python/${MY_PYTHON_RELEASE%-*}/$MY_ARCH/lib" bash ./setup.sh)
 sudo chown -R runner:runner "$MY_RUNNER_DIR/_work"
+
+# An image declared in github_runners_images adds its own setup on top of everything above.
+curl -sf --connect-timeout 2 --max-time 10 -H "Metadata-Flavor: Google" \
+	"http://metadata.google.internal/computeMetadata/v1/instance/attributes/image-setup" | base64 -d > /tmp/image-setup.sh || true
+if [ -s /tmp/image-setup.sh ]; then
+	echo "Running the image's own setup..."
+	sudo bash -euo pipefail /tmp/image-setup.sh
+fi
 
 # Cleanup: Clear package cache and temporary files
 echo "Cleaning up..."

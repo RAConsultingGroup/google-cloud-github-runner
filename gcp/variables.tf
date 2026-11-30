@@ -217,6 +217,25 @@ variable "github_runners_spot" {
   default     = false
 }
 
+variable "github_runners_images" {
+  description = "Runner images beyond the defaults, by name. Each bakes the default install on its base, one of github_runners_default_image's keys, then runs its setup script as root. A runner type picks one by naming it in its image field."
+  type = map(object({
+    base  = string
+    setup = string
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for name in keys(var.github_runners_images) : can(regex("^[a-z][a-z0-9-]*$", name))])
+    error_message = "Image names may only contain lowercase letters, digits and hyphens, and must start with a letter: they name the GCE image family."
+  }
+
+  validation {
+    condition     = alltrue([for image in values(var.github_runners_images) : contains(keys(var.github_runners_default_image), image.base)])
+    error_message = "Each image's base must be a key of github_runners_default_image."
+  }
+}
+
 # Map of default VM images for GitHub Actions Runners by architecture
 variable "github_runners_default_image" {
   description = "Default GitHub Actions Runners images (family images) for different CPU architectures"
