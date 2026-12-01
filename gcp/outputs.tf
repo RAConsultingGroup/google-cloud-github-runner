@@ -55,6 +55,14 @@ resource "local_file" "terraform-providers-file-gcs" {
   })
 }
 
+locals {
+  # The architecture each runner image's builder needs, from the base family it bakes on.
+  github_runners_image_arch = {
+    for image in distinct([for runner in var.github_runners_types : runner.image]) :
+    image => can(regex("arm64", try(var.github_runners_images[image].base, image))) ? "arm64" : "amd64"
+  }
+}
+
 # Generate shell scripts to build GCE VM images for each runner type
 resource "local_file" "github-runners-images" {
   for_each = toset(distinct([
@@ -69,11 +77,11 @@ resource "local_file" "github-runners-images" {
     image_family                = var.github_runners_default_image[try(var.github_runners_images[each.value].base, each.value)]
     image_setup                 = base64encode(try(var.github_runners_images[each.value].setup, ""))
     startup_script_gcs          = "${module.gcs-github-runners-startup-script.url}/${google_storage_bucket_object.github-runners-startup-script.output_name}"
-    machine_type                = can(regex("arm64", each.value)) ? var.github_runners_default_type["arm64"].instance_type : var.github_runners_default_type["amd64"].instance_type
-    disk_type                   = can(regex("arm64", each.value)) ? var.github_runners_default_type["arm64"].disk_type : var.github_runners_default_type["amd64"].disk_type
-    disk_size                   = can(regex("arm64", each.value)) ? var.github_runners_default_type["arm64"].disk_size : var.github_runners_default_type["amd64"].disk_size
-    disk_provisioned_iops       = can(regex("arm64", each.value)) ? var.github_runners_default_type["arm64"].disk_provisioned_iops : var.github_runners_default_type["amd64"].disk_provisioned_iops
-    disk_provisioned_throughput = can(regex("arm64", each.value)) ? var.github_runners_default_type["arm64"].disk_provisioned_throughput : var.github_runners_default_type["amd64"].disk_provisioned_throughput
+    machine_type                = var.github_runners_default_type[local.github_runners_image_arch[each.value]].instance_type
+    disk_type                   = var.github_runners_default_type[local.github_runners_image_arch[each.value]].disk_type
+    disk_size                   = var.github_runners_default_type[local.github_runners_image_arch[each.value]].disk_size
+    disk_provisioned_iops       = var.github_runners_default_type[local.github_runners_image_arch[each.value]].disk_provisioned_iops
+    disk_provisioned_throughput = var.github_runners_default_type[local.github_runners_image_arch[each.value]].disk_provisioned_throughput
     prewarm_images              = join(" ", var.github_runners_prewarm_images)
     zone                        = "${var.region}-${var.zone}"
     region                      = var.region

@@ -231,6 +231,11 @@ variable "github_runners_images" {
   }
 
   validation {
+    condition     = alltrue([for name in keys(var.github_runners_images) : !contains(keys(var.github_runners_default_image), name)])
+    error_message = "Image names must differ from github_runners_default_image's keys: a reused name would bake its setup into every runner type on that default image."
+  }
+
+  validation {
     condition     = alltrue([for image in values(var.github_runners_images) : contains(keys(var.github_runners_default_image), image.base)])
     error_message = "Each image's base must be a key of github_runners_default_image."
   }
@@ -668,9 +673,9 @@ variable "github_runners_types" {
   validation {
     condition = alltrue([
       for config in var.github_runners_types :
-      contains(keys(var.github_runners_default_image), config.image)
+      contains(concat(keys(var.github_runners_default_image), keys(var.github_runners_images)), config.image)
     ])
-    error_message = "All image values must exist as keys in github_runners_default_image."
+    error_message = "All image values must exist as keys in github_runners_default_image or github_runners_images."
   }
 
   validation {
