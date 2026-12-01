@@ -70,6 +70,11 @@ case $(uname -m) in
 		;;
 esac
 
+# A runner VM lives for one job and boots from an image baked on the newest image of its base family,
+# so updating packages at boot only costs the job: it holds the dpkg lock the job's own apt installs
+# need, and asks the mirror for packages it does not serve yet. Rebaking is what updates the fleet.
+sudo systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
+
 # Install dependencies
 echo "Installing system dependencies..."
 sudo apt-get update -yq
@@ -95,6 +100,8 @@ sudo apt-get install -y \
 	tar \
 	unzip \
 	zip
+
+sudo apt-get purge -y unattended-upgrades
 
 # Verify required commands are available
 readonly REQUIRED_COMMANDS=(curl gzip jq sed tar)
@@ -243,6 +250,23 @@ curl -fsSL "https://github.com/actions/python-versions/releases/download/$MY_PYT
 (cd "$MY_PYTHON_TMP" && sudo RUNNER_TOOL_CACHE="$MY_TOOL_CACHE" \
 	LD_LIBRARY_PATH="$MY_TOOL_CACHE/Python/${MY_PYTHON_RELEASE%-*}/$MY_ARCH/lib" bash ./setup.sh)
 sudo chown -R runner:runner "$MY_RUNNER_DIR/_work"
+
+# An image declared in github_runners_images adds its own setup on top of everything above. Only a
+# 404 means the image has none: any other answer fails the bake, so the image never ships without it.
+MY_IMAGE_SETUP_STATUS=$(curl -s --connect-timeout 2 --max-time 10 -o /tmp/image-setup.b64 -w '%{http_code}' \
+	-H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/attributes/image-setup") \
+	|| exit_with_failure "Could not reach the metadata server for the image's setup script"
+case "$MY_IMAGE_SETUP_STATUS" in
+	200)
+		echo "Running the image's own setup..."
+		base64 -d < /tmp/image-setup.b64 > /tmp/image-setup.sh
+		sudo bash -euo pipefail /tmp/image-setup.sh
+		;;
+	404) ;;
+	*)
+		exit_with_failure "Could not read the image's setup script (HTTP $MY_IMAGE_SETUP_STATUS)"
+		;;
+esac
 
 # Cleanup: Clear package cache and temporary files
 echo "Cleaning up..."
