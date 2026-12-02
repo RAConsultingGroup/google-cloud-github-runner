@@ -11,8 +11,8 @@ LABEL = 'gcp-ubuntu-24-04-4core'
 NOW = datetime(2026, 11, 2, 14, 30, tzinfo=timezone.utc)
 
 
-def instance(name, minutes_old, label=LABEL):
-    return RunnerInstance(name, 'europe-west10-a', label, NOW - timedelta(minutes=minutes_old), 'RUNNING')
+def instance(name, minutes_old, label=LABEL, now=NOW):
+    return RunnerInstance(name, 'europe-west10-a', label, now - timedelta(minutes=minutes_old), 'RUNNING')
 
 
 def runner(name, status='online', busy=False, runner_id=None):
@@ -40,9 +40,15 @@ def clients(monkeypatch):
         github.find_org_runner.return_value = None
         github.delete_org_runner.return_value = True
         github.get_registration_token.return_value = 'reg-token'
+        github.list_installation_repos.return_value = ['acme/app']
+        github.list_waiting_jobs.return_value = []
         gcloud.list_runner_instances.return_value = []
         github_class.return_value, gcloud_class.return_value = github, gcloud
         yield github, gcloud
+
+
+def waiting_job(label=LABEL):
+    return {'status': 'queued', 'labels': [label]}
 
 
 def deleted_vms(gcloud):
@@ -194,3 +200,60 @@ class TestWarmPool:
         monkeypatch.setenv('WARM_POOL_SCHEDULE', json.dumps({LABEL: [1, 2]}))
         with pytest.raises(ValueError, match='24 hourly sizes'):
             ReconcileService(now=NOW)
+
+
+class TestWaitingJobs:
+    # 20:30 UTC: outside the warm pool hours, so every created runner is for a waiting job.
+    EVENING = NOW.replace(hour=20)
+
+    def test_job_left_queued_without_a_runner_gets_one(self, clients):
+        github, gcloud = clients
+        github.list_waiting_jobs.return_value = [waiting_job()]
+        assert ReconcileService(now=self.EVENING).run()['created_for_waiting_jobs'] == 1
+        gcloud.create_runner_instance.assert_called_once_with('reg-token', 'https://github.com/acme', LABEL, 'acme/app')
+
+    def test_only_jobs_queued_longer_than_a_runner_takes_to_start_count_as_waiting(self, clients):
+        github, _ = clients
+        ReconcileService(now=self.EVENING).run()
+        assert github.list_waiting_jobs.call_args.kwargs['since_before'] == self.EVENING - timedelta(minutes=2)
+
+    def test_idle_and_booting_runners_are_counted_against_the_waiting_jobs(self, clients):
+        github, gcloud = clients
+        github.list_waiting_jobs.return_value = [waiting_job()] * 3
+        gcloud.list_runner_instances.return_value = [
+            instance(name, minutes_old, now=self.EVENING) for name, minutes_old in (('idle', 3), ('booting', 1), ('busy', 3))
+        ]
+        github.list_org_runners.return_value = [runner('idle'), runner('busy', busy=True)]
+        assert ReconcileService(now=self.EVENING).run()['created_for_waiting_jobs'] == 1
+
+    def test_vm_whose_runner_never_registered_does_not_cover_a_waiting_job(self, clients):
+        github, gcloud = clients
+        github.list_waiting_jobs.return_value = [waiting_job()]
+        gcloud.list_runner_instances.return_value = [instance('lost-registration', 4, now=self.EVENING)]
+        assert ReconcileService(now=self.EVENING).run()['created_for_waiting_jobs'] == 1
+
+    def test_runners_of_another_label_do_not_cover_a_waiting_job(self, clients):
+        github, gcloud = clients
+        github.list_waiting_jobs.return_value = [waiting_job('gcp-ubuntu-24-04-2core')]
+        gcloud.list_runner_instances.return_value = [instance('idle', 3, now=self.EVENING)]
+        github.list_org_runners.return_value = [runner('idle')]
+        ReconcileService(now=self.EVENING).run()
+        assert gcloud.create_runner_instance.call_args.args[2] == 'gcp-ubuntu-24-04-2core'
+
+    def test_jobs_for_runners_hosted_elsewhere_are_ignored(self, clients):
+        github, gcloud = clients
+        github.list_waiting_jobs.return_value = [waiting_job('ubuntu-latest')]
+        ReconcileService(now=self.EVENING).run()
+        gcloud.create_runner_instance.assert_not_called()
+
+    def test_one_run_creates_a_bounded_number_of_runners_for_waiting_jobs(self, clients):
+        github, _ = clients
+        github.list_waiting_jobs.return_value = [waiting_job()] * 80
+        assert ReconcileService(now=self.EVENING).run()['created_for_waiting_jobs'] == 50
+
+    def test_failed_creation_is_left_for_the_next_run(self, clients):
+        github, gcloud = clients
+        github.list_waiting_jobs.return_value = [waiting_job()] * 3
+        gcloud.create_runner_instance.side_effect = RuntimeError('QUOTA_EXCEEDED')
+        assert ReconcileService(now=self.EVENING).run()['created_for_waiting_jobs'] == 0
+        assert gcloud.create_runner_instance.call_count == 1

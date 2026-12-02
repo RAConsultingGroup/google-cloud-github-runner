@@ -147,17 +147,51 @@ class GitHubClient:
     def list_org_runners(self, org_name):
         """List the organization's self-hosted runners (id, name, status, busy)."""
         # https://docs.github.com/en/rest/actions/self-hosted-runners#list-self-hosted-runners-for-an-organization
+        return self._list(f"https://api.github.com/orgs/{org_name}/actions/runners", 'runners')
+
+    def _list(self, url, key, params=None):
+        """Collect every page of an installation-scoped listing whose items sit under key."""
         headers = self._headers(self.get_installation_access_token())
-        url = f"https://api.github.com/orgs/{org_name}/actions/runners"
-        params = {'per_page': 100}
-        runners = []
+        params = {'per_page': 100, **(params or {})}
+        items = []
         while url:
             response = requests.get(url, headers=headers, params=params, timeout=REQUEST_TIMEOUT)
             response.raise_for_status()
-            runners.extend(response.json()['runners'])
+            items.extend(response.json()[key])
             url = response.links.get('next', {}).get('url')
             params = None
-        return runners
+        return items
+
+    def list_installation_repos(self):
+        """List the full names of the repositories the app is installed on."""
+        # https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation
+        repos = self._list("https://api.github.com/installation/repositories", 'repositories')
+        return [repo['full_name'] for repo in repos]
+
+    def list_waiting_jobs(self, repo_name, since_before, max_runs):
+        """List a repository's jobs that have been queued for a runner since before since_before.
+
+        GitHub has no listing of queued jobs, so this reads the jobs of each unfinished run: one request
+        per run, bounded by max_runs (oldest runs first, where a stranded job sits).
+        """
+        # https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-repository
+        # https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run
+        base = f"https://api.github.com/repos/{repo_name}/actions/runs"
+        runs = [
+            run for status in ('queued', 'in_progress')
+            for run in self._list(base, 'workflow_runs', {'status': status})
+            if datetime.fromisoformat(run['created_at']) < since_before
+        ]
+        runs.sort(key=lambda run: run['created_at'])
+        if len(runs) > max_runs:
+            logger.warning(
+                "Checking the oldest %d of %d unfinished runs in %s for waiting jobs", max_runs, len(runs), repo_name
+            )
+        return [
+            job for run in runs[:max_runs]
+            for job in self._list(f"{base}/{run['id']}/jobs", 'jobs', {'filter': 'latest'})
+            if job['status'] == 'queued' and datetime.fromisoformat(job['created_at']) < since_before
+        ]
 
     def find_org_runner(self, org_name, runner_name):
         """Look up one runner by name, independent of the paged listing. Returns it, or None if not registered."""

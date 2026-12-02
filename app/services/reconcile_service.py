@@ -3,7 +3,8 @@ Periodic reconciliation of runner VMs with GitHub, driven by Cloud Scheduler.
 
 Webhooks alone lose jobs: GitHub never retries a failed delivery, so a queued-job webhook that hit a
 GCE quota error or a saturated manager leaves its job without a VM. Each run retries those
-deliveries, keeps a scheduled pool of idle runners ready, and deletes runner VMs nothing will use.
+deliveries, keeps a scheduled pool of idle runners ready, deletes runner VMs nothing will use, and
+creates runners for jobs that are still queued although their webhook was handled.
 """
 import json
 import logging
@@ -12,6 +13,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from google.api_core.exceptions import NotFound
 from app.clients import GitHubClient, GCloudClient
+from app.services.webhook_service import runner_label
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,15 @@ BOOT_GRACE = timedelta(minutes=10)
 SPARE_AGE = timedelta(minutes=5)
 # Pool runners are replaced before the VMs' max_run_duration (4h) could cut a job short.
 MAX_IDLE_AGE = timedelta(hours=3)
+# A runner is listening about 40 seconds after its webhook (64 at worst), so a job queued this long
+# lost its runner: the VM insert failed after the webhook was answered, or the runner never
+# registered or lost its registration. Nothing else notices, and the job waits for a runner freed
+# by another job.
+QUEUED_GRACE = timedelta(minutes=2)
+# A VM this young may still be booting; an older one without a registered runner will not take a job.
+STARTUP_TIME = timedelta(minutes=2)
+MAX_RUNS_CHECKED_PER_REPO = 60
+MAX_CREATED_FOR_WAITING_JOBS_PER_RUN = 50
 
 
 def delivery_succeeded_later(last_success, failure):
@@ -58,7 +69,11 @@ class ReconcileService:
         deleted = self.delete_unneeded(instances, runners)
         remaining = [instance for instance in instances if instance.name not in deleted]
         created = self.top_up_warm_pool(remaining, runners)
-        result = {'redelivered': redelivered, 'deleted': len(deleted), 'created': created}
+        created_for_waiting_jobs = self.create_runners_for_waiting_jobs(remaining, runners)
+        result = {
+            'redelivered': redelivered, 'deleted': len(deleted), 'created': created,
+            'created_for_waiting_jobs': created_for_waiting_jobs,
+        }
         logger.info("Reconcile finished: %s", result)
         return result
 
@@ -151,6 +166,48 @@ class ReconcileService:
                     logger.error("Failed to create warm pool runner for %s, retrying next run: %s", label, e)
                     break
         return created
+
+    def create_runners_for_waiting_jobs(self, instances, runners):
+        """Create a runner for each job queued longer than QUEUED_GRACE beyond the idle and booting runners."""
+        waiting = defaultdict(list)
+        for repo_name in self.github_client.list_installation_repos():
+            jobs = self.github_client.list_waiting_jobs(
+                repo_name, since_before=self.now - QUEUED_GRACE, max_runs=MAX_RUNS_CHECKED_PER_REPO
+            )
+            for job in jobs:
+                label = runner_label(job['labels'])
+                if label:
+                    waiting[label].append(repo_name)
+        shortfall = [
+            (label, repo_name) for label, repo_names in waiting.items()
+            for repo_name in repo_names[self._ready(instances, runners, label):]
+        ]
+        created = 0
+        for label, repo_name in shortfall[:MAX_CREATED_FOR_WAITING_JOBS_PER_RUN]:
+            try:
+                token = self.github_client.get_registration_token(org_name=self.org_name)
+                if self.gcloud_client.create_runner_instance(
+                    token, f"https://github.com/{self.org_name}", label, repo_name
+                ) is not None:
+                    created += 1
+            except Exception as e:
+                logger.error("Failed to create a runner for a waiting %s job, retrying next run: %s", label, e)
+                break
+        if shortfall:
+            logger.warning(
+                "%d jobs queued longer than %s had no idle or booting runner; created %d runners",
+                len(shortfall), QUEUED_GRACE, created,
+            )
+        return created
+
+    def _ready(self, instances, runners, label):
+        """Count the label's runners that can still take a job: idle ones, and VMs young enough to be booting."""
+        return sum(
+            1 for instance in instances
+            if instance.runner_label == label
+            and (self._is_idle(instance, runners)
+                 or (instance.name not in runners and self._age(instance) < STARTUP_TIME))
+        )
 
     def _age(self, instance):
         return self.now - instance.created_at

@@ -329,6 +329,34 @@ class TestGCloudClientMultiZone:
         assert len(used_zones) > 1
 
     @patch('app.clients.gcloud_client.compute_v1')
+    def test_redelivered_job_is_created_in_the_zone_of_its_first_delivery(self, mock_compute, mock_multi_zone_env):
+        """A redelivery must hit the existing VM's name conflict, not start a second VM in another zone."""
+        self._mock_template(mock_compute)
+        mock_compute.InstancesClient.return_value = MagicMock()
+
+        client = GCloudClient()
+        for _ in range(20):
+            client.create_runner_instance(
+                'fake-token-12345678', 'https://github.com/owner/repo', 'gcp-ubuntu-24.04', job_id=142423783650
+            )
+
+        assert len({call.kwargs['zone'] for call in mock_compute.InsertInstanceRequest.call_args_list}) == 1
+
+    @patch('app.clients.gcloud_client.compute_v1')
+    def test_jobs_are_spread_across_zones(self, mock_compute, mock_multi_zone_env):
+        self._mock_template(mock_compute)
+        mock_compute.InstancesClient.return_value = MagicMock()
+
+        client = GCloudClient()
+        for job_id in range(142423783650, 142423783656):
+            client.create_runner_instance(
+                'fake-token-12345678', 'https://github.com/owner/repo', 'gcp-ubuntu-24.04', job_id=job_id
+            )
+
+        zones = [call.kwargs['zone'] for call in mock_compute.InsertInstanceRequest.call_args_list]
+        assert sorted(zones) == sorted(['europe-west10-a', 'europe-west10-b', 'europe-west10-c'] * 2)
+
+    @patch('app.clients.gcloud_client.compute_v1')
     def test_delete_runner_instance_locates_zone(self, mock_compute, mock_multi_zone_env):
         """With multiple zones, the instance's actual zone is looked up before deletion."""
         mock_instance_client = MagicMock()

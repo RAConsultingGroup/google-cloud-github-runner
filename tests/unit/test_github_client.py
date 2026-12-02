@@ -267,3 +267,48 @@ class TestRunnerAndDeliveryApi:
         mock_post.return_value = _response(202)
         GitHubClient().redeliver(99)
         assert mock_post.call_args.args[0] == 'https://api.github.com/app/hook/deliveries/99/attempts'
+
+    @patch('app.clients.github_client.requests.get')
+    def test_installation_repos_are_listed_by_full_name(self, mock_get):
+        mock_get.return_value = _response(json_body={'repositories': [{'full_name': 'acme/app'}, {'full_name': 'acme/infra'}]})
+        assert GitHubClient().list_installation_repos() == ['acme/app', 'acme/infra']
+
+    @patch('app.clients.github_client.requests.get')
+    def test_waiting_jobs_are_the_queued_jobs_of_unfinished_runs_older_than_the_cutoff(self, mock_get):
+        runs = {
+            'queued': [{'id': 1, 'created_at': '2026-11-02T14:20:00Z'}],
+            'in_progress': [{'id': 2, 'created_at': '2026-11-02T14:10:00Z'}, {'id': 3, 'created_at': '2026-11-02T14:29:30Z'}],
+        }
+        jobs = {
+            1: [{'id': 10, 'status': 'queued', 'created_at': '2026-11-02T14:20:00Z'}],
+            2: [
+                {'id': 20, 'status': 'in_progress', 'created_at': '2026-11-02T14:10:00Z'},
+                {'id': 21, 'status': 'queued', 'created_at': '2026-11-02T14:25:00Z'},
+                {'id': 22, 'status': 'queued', 'created_at': '2026-11-02T14:29:00Z'},
+            ],
+        }
+
+        def get(url, headers, params, timeout):
+            if url.endswith('/actions/runs'):
+                return _response(json_body={'workflow_runs': runs[params['status']]})
+            return _response(json_body={'jobs': jobs[int(url.split('/')[-2])]})
+
+        mock_get.side_effect = get
+        cutoff = datetime(2026, 11, 2, 14, 28, tzinfo=timezone.utc)
+        waiting = GitHubClient().list_waiting_jobs('acme/app', since_before=cutoff, max_runs=60)
+        assert [job['id'] for job in waiting] == [21, 10]
+
+    @patch('app.clients.github_client.requests.get')
+    def test_waiting_jobs_read_a_bounded_number_of_runs_oldest_first(self, mock_get):
+        runs = [{'id': minute, 'created_at': f'2026-11-02T14:{minute:02d}:00Z'} for minute in (12, 10, 11)]
+
+        def get(url, headers, params, timeout):
+            if url.endswith('/actions/runs'):
+                return _response(json_body={'workflow_runs': runs if params['status'] == 'in_progress' else []})
+            return _response(json_body={'jobs': []})
+
+        mock_get.side_effect = get
+        cutoff = datetime(2026, 11, 2, 14, 28, tzinfo=timezone.utc)
+        GitHubClient().list_waiting_jobs('acme/app', since_before=cutoff, max_runs=2)
+        job_urls = [c.args[0] for c in mock_get.call_args_list if c.args[0].endswith('/jobs')]
+        assert job_urls == [f'https://api.github.com/repos/acme/app/actions/runs/{run}/jobs' for run in (10, 11)]
