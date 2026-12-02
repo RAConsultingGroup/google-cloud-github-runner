@@ -8,6 +8,11 @@ from app.clients import GitHubClient, GCloudClient
 logger = logging.getLogger(__name__)
 
 
+def runner_label(labels):
+    """Return the job label this manager creates runners for, or None when the job is not ours."""
+    return next((label for label in labels or [] if label.startswith('gcp-') or label.lower() == 'dependabot'), None)
+
+
 class WebhookService:
     """Service to process GitHub webhook payloads and trigger runner lifecycle actions."""
 
@@ -68,12 +73,7 @@ class WebhookService:
 
         # https://docs.github.com/en/webhooks/webhook-events-and-payloads?actionType=queued#workflow_job
         if action == 'queued':
-            template_name = None
-            if labels:
-                for label in labels:
-                    if label.startswith('gcp-') or label.lower() == 'dependabot':
-                        template_name = label
-                        break
+            template_name = runner_label(labels)
             if template_name:
                 logger.info(
                     "Found matching label prefix: %s, delivery_id: %s",

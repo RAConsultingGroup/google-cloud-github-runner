@@ -159,7 +159,9 @@ class GCloudClient:
         else:
             instance_name = f"gcp-runner-{instance_uuid}"
 
-        zone = random.choice(self.zones)
+        # The job-derived name only makes a redelivered webhook a no-op inside one zone, so a job
+        # always maps to the same zone; a second VM elsewhere fails to register under the taken name.
+        zone = self.zones[job_id % len(self.zones)] if job_id is not None else random.choice(self.zones)
         logger.info(
             "Creating GCE instance %s in zone %s with template %s, delivery_id: %s",
             instance_name,
