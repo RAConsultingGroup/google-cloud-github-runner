@@ -38,7 +38,6 @@ The infrastructure is managed via Terraform.
 
 - `app/`: Python source code for the Flask application.
 - `gcp/`: Terraform configuration for Google Cloud resources.
-- `aws/`: Image bake for the AWS runner fleet, which is run by terraform-aws-github-runner rather than `app/`. See `aws/README.md`.
 - `tests/`: Pytest test suite.
 - `scripts/`: Utility scripts.
 

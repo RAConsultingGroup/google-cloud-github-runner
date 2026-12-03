@@ -47,17 +47,6 @@ readonly MY_GH_VERSION="2.98.0"
 readonly MY_PYTHON_RELEASE="3.12.16-40260402378"
 readonly MY_NODE_RELEASE="22.23.4-39619033003"
 readonly MY_GO_RELEASE="1.26.4-26891772857"
-# EC2 images only: GCE's Ubuntu images ship gcloud, and only the AWS runner start script needs the AWS CLI.
-#   apt-cache madison google-cloud-cli
-#   https://raw.githubusercontent.com/aws/aws-cli/v2/CHANGELOG.rst
-readonly MY_GCLOUD_VERSION="594.0.1-0"
-readonly MY_AWSCLI_VERSION="2.43.2"
-
-# The bake says which cloud it runs on. On EC2 it also passes the prewarm list (PREWARM_IMAGES),
-# the image's own setup (IMAGE_SETUP_B64) and the runner start script (START_RUNNER_SCRIPT) in the
-# environment; on GCE the first two come from instance metadata.
-readonly MY_CLOUD="${RUNNER_CLOUD:-gcp}"
-readonly MY_GCE_ATTRIBUTES="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
 
 # Prevent interactive prompts during package installation
 export DEBIAN_FRONTEND=noninteractive
@@ -177,13 +166,14 @@ fi
 # Pre-pull what CI needs on nearly every job: runners are one-job-and-destroyed, so no
 # image cache survives between jobs. Non-fatal by design - a missed image is fetched at
 # runtime, and a registry hiccup must not block a fleet-wide image update.
-if [ "$MY_CLOUD" = "gcp" ]; then
-	MY_PREWARM_IMAGES=$(curl -sf --connect-timeout 2 --max-time 10 -H "Metadata-Flavor: Google" \
-		"$MY_GCE_ATTRIBUTES/prewarm-images" || true)
-else
-	MY_PREWARM_IMAGES="${PREWARM_IMAGES:-}"
+#
+# A bake hands this script the prewarm list and the image's own setup (further down) either in the
+# environment, as PREWARM_IMAGES and IMAGE_SETUP_B64, or as GCE instance metadata.
+if [ -z "${PREWARM_IMAGES+set}" ]; then
+	PREWARM_IMAGES=$(curl -sf --connect-timeout 2 --max-time 10 -H "Metadata-Flavor: Google" \
+		"http://metadata.google.internal/computeMetadata/v1/instance/attributes/prewarm-images" || true)
 fi
-for image in $MY_PREWARM_IMAGES; do
+for image in $PREWARM_IMAGES; do
 	sudo docker pull "$image" || echo "WARNING: could not pre-pull $image"
 done
 
@@ -267,41 +257,13 @@ curl -fsSL "https://github.com/actions/python-versions/releases/download/$MY_PYT
 	LD_LIBRARY_PATH="$MY_TOOL_CACHE/Python/${MY_PYTHON_RELEASE%-*}/$MY_ARCH/lib" bash ./setup.sh)
 sudo chown -R runner:runner "$MY_RUNNER_DIR/_work"
 
-if [ "$MY_CLOUD" = "aws" ]; then
-	echo "Installing the AWS CLI and gcloud..."
-	case "$MY_ARCH" in
-		arm64) MY_AWSCLI_ARCH="aarch64" ;;
-		*) MY_AWSCLI_ARCH="x86_64" ;;
-	esac
-	curl -fsSL -o "/tmp/awscli.zip" "https://awscli.amazonaws.com/awscli-exe-linux-${MY_AWSCLI_ARCH}-${MY_AWSCLI_VERSION}.zip"
-	unzip -q "/tmp/awscli.zip" -d "/tmp"
-	sudo /tmp/aws/install
-	sudo curl -fsSL "https://packages.cloud.google.com/apt/doc/apt-key.gpg" | sudo gpg --dearmor -o "/usr/share/keyrings/cloud.google.gpg"
-	echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" | sudo tee "/etc/apt/sources.list.d/google-cloud-sdk.list" >/dev/null
-	sudo apt-get update -yq
-	sudo apt-get install -y google-cloud-cli="$MY_GCLOUD_VERSION"
-
-	# Shell access to a runner goes through Session Manager; Canonical's EC2 images ship the agent as a snap.
-	if ! snap list amazon-ssm-agent >/dev/null 2>&1; then
-		sudo snap install amazon-ssm-agent --classic
-	fi
-
-	# terraform-aws-github-runner starts a prebuilt image with no user data: its start script has to be
-	# in the image, runs on every boot, and expects the runner in /opt/actions-runner, owned by the
-	# user it starts the runner as.
-	[ -f "${START_RUNNER_SCRIPT:-}" ] || exit_with_failure "START_RUNNER_SCRIPT does not name the runner start script"
-	sudo ln -s "$MY_RUNNER_DIR" "/opt/actions-runner"
-	sudo chown -R runner:runner "$MY_RUNNER_DIR"
-	sudo install -m 0755 "$START_RUNNER_SCRIPT" "/var/lib/cloud/scripts/per-boot/start-runner.sh"
-fi
-
 # An image declared in github_runners_images adds its own setup on top of everything above. Only a
 # 404 means the image has none: any other answer fails the bake, so the image never ships without it.
-if [ "$MY_CLOUD" = "gcp" ]; then
+if [ -z "${IMAGE_SETUP_B64+set}" ]; then
 	MY_IMAGE_SETUP_STATUS=$(curl -s --connect-timeout 2 --max-time 10 -o /tmp/image-setup.b64 -w '%{http_code}' \
-		-H "Metadata-Flavor: Google" "$MY_GCE_ATTRIBUTES/image-setup") \
+		-H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/attributes/image-setup") \
 		|| exit_with_failure "Could not reach the metadata server for the image's setup script"
-elif [ -n "${IMAGE_SETUP_B64:-}" ]; then
+elif [ -n "$IMAGE_SETUP_B64" ]; then
 	printf '%s' "$IMAGE_SETUP_B64" > /tmp/image-setup.b64
 	MY_IMAGE_SETUP_STATUS=200
 else
