@@ -166,8 +166,14 @@ fi
 # Pre-pull what CI needs on nearly every job: runners are one-job-and-destroyed, so no
 # image cache survives between jobs. Non-fatal by design - a missed image is fetched at
 # runtime, and a registry hiccup must not block a fleet-wide image update.
-for image in $(curl -sf --connect-timeout 2 --max-time 10 -H "Metadata-Flavor: Google" \
-	"http://metadata.google.internal/computeMetadata/v1/instance/attributes/prewarm-images" || true); do
+#
+# A bake hands this script the prewarm list and the image's own setup (further down) either in the
+# environment, as PREWARM_IMAGES and IMAGE_SETUP_B64, or as GCE instance metadata.
+if [ -z "${PREWARM_IMAGES+set}" ]; then
+	PREWARM_IMAGES=$(curl -sf --connect-timeout 2 --max-time 10 -H "Metadata-Flavor: Google" \
+		"http://metadata.google.internal/computeMetadata/v1/instance/attributes/prewarm-images" || true)
+fi
+for image in $PREWARM_IMAGES; do
 	sudo docker pull "$image" || echo "WARNING: could not pre-pull $image"
 done
 
@@ -253,9 +259,16 @@ sudo chown -R runner:runner "$MY_RUNNER_DIR/_work"
 
 # An image declared in github_runners_images adds its own setup on top of everything above. Only a
 # 404 means the image has none: any other answer fails the bake, so the image never ships without it.
-MY_IMAGE_SETUP_STATUS=$(curl -s --connect-timeout 2 --max-time 10 -o /tmp/image-setup.b64 -w '%{http_code}' \
-	-H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/attributes/image-setup") \
-	|| exit_with_failure "Could not reach the metadata server for the image's setup script"
+if [ -z "${IMAGE_SETUP_B64+set}" ]; then
+	MY_IMAGE_SETUP_STATUS=$(curl -s --connect-timeout 2 --max-time 10 -o /tmp/image-setup.b64 -w '%{http_code}' \
+		-H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/attributes/image-setup") \
+		|| exit_with_failure "Could not reach the metadata server for the image's setup script"
+elif [ -n "$IMAGE_SETUP_B64" ]; then
+	printf '%s' "$IMAGE_SETUP_B64" > /tmp/image-setup.b64
+	MY_IMAGE_SETUP_STATUS=200
+else
+	MY_IMAGE_SETUP_STATUS=404
+fi
 case "$MY_IMAGE_SETUP_STATUS" in
 	200)
 		echo "Running the image's own setup..."
